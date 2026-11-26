@@ -1,6 +1,7 @@
 # ==============================================================================
 #  TRACE FORGE — Windows Installer (PowerShell 5.1 & 7+ Compatible)
-#  Installs the native engine & registers Chrome Native Messaging host.
+#  Installs the native engine, registers Chrome Native Messaging host,
+#  and starts the background HTTP daemon on port 8766.
 #
 #  Usage:
 #    irm https://raw.githubusercontent.com/tracedevtools/Forge-release/main/install.ps1 | iex
@@ -37,6 +38,7 @@ $LocalAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $e
 $InstallDir = Join-Path $LocalAppData "trace-rust\native-host"
 $FinalBinaryPath = Join-Path $InstallDir $BinaryName
 $WorkspaceDir = Join-Path $env:USERPROFILE "Documents\Trace\greenfield"
+$LogDir = Join-Path $env:USERPROFILE ".trace\logs"
 
 $AllowedExtensionIds = @(
     "akabcpcfdkapeompkabhpdaofmmfjcdh",
@@ -64,7 +66,7 @@ function Show-Banner {
 }
 
 function Show-Step($num, $title, $desc) {
-    Write-Host "  $BLUE$BOLD[$num/4]$RESET $title $DIM→$RESET $desc"
+    Write-Host "  $BLUE$BOLD[$num/5]$RESET $title $DIM→$RESET $desc"
 }
 
 function Show-Success($msg) {
@@ -100,13 +102,13 @@ function Detect-Platform {
 
 # 2. Resolve Engine Version
 function Resolve-Release {
-    Show-Step "2" "Release repository" "$CYAN github.com/$Repo (v0.1.0) $RESET"
+    Show-Step "2" "Release repository" "$CYAN github.com/$Repo (latest) $RESET"
 }
 
 # 3. Fast & Reliable Download
 function Download-Binary {
-    Show-Step "3" "Downloading binary" "$DIM fetching trace-http-bridge.exe (~46 MB)...$RESET"
-    
+    Show-Step "3" "Downloading binary" "$DIM fetching trace-http-bridge.exe...$RESET"
+
     if (-not (Test-Path $InstallDir)) {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
@@ -114,9 +116,10 @@ function Download-Binary {
     $tempFile = Join-Path $InstallDir "$BinaryName.tmp"
     $downloadSuccess = $false
 
+    # Check latest release first so users always get the newest daemon routes
     $urls = @(
-        "https://github.com/$Repo/releases/download/v0.1.0/$BinaryName",
-        "https://github.com/$Repo/releases/latest/download/$BinaryName"
+        "https://github.com/$Repo/releases/latest/download/$BinaryName",
+        "https://github.com/$Repo/releases/download/v0.1.0/$BinaryName"
     )
 
     foreach ($url in $urls) {
@@ -127,7 +130,7 @@ function Download-Binary {
             $webClient = New-Object System.Net.WebClient
             $webClient.Headers.Add("User-Agent", "Trace-Windows-Installer")
             $webClient.DownloadFile($url, $tempFile)
-            
+
             if ((Test-Path $tempFile) -and ((Get-Item $tempFile).Length -gt 1000000)) {
                 $downloadSuccess = $true
                 break
@@ -145,6 +148,12 @@ function Download-Binary {
     }
 
     if ($downloadSuccess -and (Test-Path $tempFile)) {
+        # Stop any running trace-http-bridge.exe before replacing it (Windows locks open executables)
+        try {
+            Get-Process -Name "trace-http-bridge" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 500
+        } catch {}
+
         Move-Item -Path $tempFile -Destination $FinalBinaryPath -Force
         Show-Success "Binary installed to $CYAN$FinalBinaryPath$RESET"
     } else {
@@ -215,14 +224,75 @@ Trace creates new projects here when you click Connect in the Trace extension.
     Show-Success "Workspace ready at $DIM$WorkspaceDir$RESET"
 }
 
+# 5. Start Background HTTP Daemon & Auto-Start on Sign-In (for Web App + Extension)
+function Setup-Daemon {
+    Show-Step "5" "Starting local daemon" "$CYAN http://127.0.0.1:8766 $RESET"
+
+    if (-not (Test-Path $LogDir)) {
+        New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    }
+
+    # Launcher VBS/batchless hidden startup via HKCU Run key so Windows login starts the daemon silently
+    try {
+        $launcherCmd = "cmd.exe /c start `"`" /min `"$FinalBinaryPath`""
+        # Prefer running a tiny hidden PowerShell wrapper or direct exe via Run key (VBS prevents console flash)
+        $vbsPath = Join-Path $InstallDir "start-forge-daemon.vbs"
+        $vbsContent = "CreateObject(`"WScript.Shell`").Run `"`"`"$FinalBinaryPath`"`"`", 0, False"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($vbsPath, $vbsContent, $utf8NoBom)
+
+        $runRegKey = "HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+        $runVal = "wscript.exe `"$vbsPath`""
+        Start-Process -FilePath "reg.exe" -ArgumentList "add `"$runRegKey`" /v `"TraceForgeDaemon`" /t REG_SZ /d `"$runVal`" /f" -NoNewWindow -Wait -PassThru | Out-Null
+        Show-Success "Auto-start enabled on Windows sign-in"
+    } catch {
+        Show-Warn "Could not register startup entry (you can still launch trace-http-bridge.exe manually)"
+    }
+
+    # Launch detached HTTP bridge now (non-stdio standalone HTTP mode on port 8766)
+    try {
+        $env:TRACE_HTTP_PORT = "8766"
+        $stdoutLog = Join-Path $LogDir "forge-daemon.log"
+        $stderrLog = Join-Path $LogDir "forge-daemon.err"
+        Start-Process -FilePath $FinalBinaryPath `
+            -WorkingDirectory $WorkspaceDir `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $stdoutLog `
+            -RedirectStandardError $stderrLog
+    } catch {
+        Show-Warn "Failed to spawn daemon automatically: $_"
+        return
+    }
+
+    # Wait up to ~6 seconds for http://127.0.0.1:8766/health
+    $healthy = $false
+    for ($i = 0; $i -lt 12; $i++) {
+        Start-Sleep -Milliseconds 500
+        try {
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8766/health" -UseBasicParsing -TimeoutSec 2
+            if ($resp.StatusCode -eq 200) {
+                $healthy = $true
+                break
+            }
+        } catch {}
+    }
+
+    if ($healthy) {
+        Show-Success "Local daemon live on $CYANhttp://127.0.0.1:8766$RESET"
+    } else {
+        Show-Warn "Daemon started; check logs at $DIM$LogDir$RESET if port 8766 isn't detected immediately"
+    }
+}
+
 # Summary Screen
 function Show-Summary {
     Write-Host "`n$DIM──────────────────────────────────────────────────────────────────$RESET"
-    Write-Host "  $GREEN${BOLD}✅ Trace Forge installed successfully!$RESET`n"
+    Write-Host "  $GREEN${BOLD}✅ Trace Forge installed and running!$RESET`n"
     Write-Host "  ${BOLD}Binary:$RESET    $CYAN$FinalBinaryPath$RESET"
+    Write-Host "  ${BOLD}Daemon:$RESET    $CYANhttp://127.0.0.1:8766$RESET"
     Write-Host "  ${BOLD}Host ID:$RESET   $DIM$HostName$RESET"
     Write-Host "  ${BOLD}Workspace:$RESET $DIM$WorkspaceDir$RESET`n"
-    Write-Host "  $BLUE${BOLD}🚀 Next Step:$RESET Open Chrome and click ${BOLD}Connect$RESET in the Trace panel."
+    Write-Host "  $BLUE${BOLD}🚀 Next Step:$RESET Return to ${BOLD}app.gettrace.dev$RESET (or click Connect in Chrome)."
     Write-Host "$DIM──────────────────────────────────────────────────────────────────$RESET`n"
 }
 
@@ -232,6 +302,7 @@ function Main {
     Resolve-Release
     Download-Binary
     Register-Manifests
+    Setup-Daemon
     Show-Summary
 }
 
